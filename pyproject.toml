@@ -1,0 +1,23 @@
+[project]
+name = "riemdag"
+version = "0.1.0"
+requires-python = ">=3.13"
+license = {text = "MIT"}
+dependencies = [
+    "jax>=0.12.1",
+    "optax>=0.2.9",
+    "scipy>=1.18.1",
+    "wandb>=0.31.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.ruff.lint.isort]
+known-third-party = ["wandb"]

@@ -1,0 +1,157 @@
+import argparse
+import atexit
+import time
+from functools import partial
+
+import jax
+import jax.numpy as jnp
+import optax
+import wandb
+
+from riemdag import dag, data, manifold, metrics, optim
+
+SINKHORN_ITER = 100
+BIRKHOFF_ITER = 1000
+ALPHA = 0.5
+THRESHOLD = 0.3
+MIN_ENTRY = 1e-3
+PATIENCE = 50
+INTERIOR = ("rsgd", "radam", "rtr")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tag", required=True)
+    parser.add_argument(
+        "--arm", required=True, choices=["rsgd", "radam", "rtr", "a0", "b"]
+    )
+    parser.add_argument("--d", type=int)
+    parser.add_argument("--graph")
+    parser.add_argument("--sem", choices=["ev", "nv"])
+    parser.add_argument("--scale", choices=["raw", "std"])
+    parser.add_argument("--n", type=int)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--steps", type=int)
+    parser.add_argument("--lr", type=float)
+    parser.add_argument("--eta", type=float)
+    parser.add_argument("--delta0", type=float)
+    parser.add_argument("--stop", choices=["budget", "entry", "round"])
+    return parser.parse_args()
+
+
+def init(config):
+    run = wandb.init(
+        project="riemdag",
+        entity="king-ai-labs",
+        mode="offline" if wandb.api.api_key is None else None,
+        job_type=config["job_type"],
+        tags=config["tags"],
+        config=config,
+    )
+    wandb.define_metric("*", step_metric="step")
+    atexit.register(run.finish)
+    return run
+
+
+def loss(arm, x, params):
+    if arm == "a0":
+        return dag.sinkhorn_params_loss(params, x, 0.0, 1.0, SINKHORN_ITER)
+    return dag.loss(params, x, 0.0)
+
+
+def report(arm, params, new_params, value, grad_norm):
+    theta, l = params
+    p = manifold.sinkhorn(theta, SINKHORN_ITER) if arm == "a0" else theta
+    leaf = new_params[0]
+    ok = jnp.all(jnp.isfinite(leaf)) & (leaf.min() > 0 if arm in INTERIOR else True)
+    return (p, l), {"loss": value, "grad_norm": grad_norm, "min_entry": p.min()}, ok
+
+
+def birkhoff(eta, g, p):
+    return dag.projected_gradient_step(p, g, eta, ALPHA, BIRKHOFF_ITER) - p
+
+
+def rtr_step(arm, d, pm, f, carry):
+    tcg_iter = 2 * d**2
+    new, s = optim.rtr(pm, f, carry[0], 1, carry[1], 10.0, 0.1, tcg_iter, 0.1, 1.0)
+    pl, scalars, ok = report(arm, carry[0], new[0], s["loss"][0], s["grad_norm"][0])
+    return new, pl, {**scalars, "delta": s["delta"][0], "rho": s["rho"][0]}, ok
+
+
+def first_order_step(arm, mp, f, opt, carry):
+    params, state = carry
+    value, grads = jax.value_and_grad(f)(params)
+    updates, state = opt.update(grads, state, params)
+    new_params = optax.apply_updates(params, updates)
+    rg = mp.rgrad(params[0], grads[0])
+    norm = jnp.sqrt(mp.inner(params[0], rg, rg) + jnp.sum(grads[1] ** 2))
+    return (new_params, state), *report(arm, params, new_params, value, norm)
+
+
+def main():
+    args = parse_args()
+    jax.config.update("jax_enable_x64", True)
+    run = init({**vars(args), "job_type": "experiment", "tags": [args.tag]})
+    key_graph, key_sem, key_start = jax.random.split(jax.random.key(args.seed), 3)
+    graph = data.random_dag(key_graph, args.d, args.graph[:2], int(args.graph[2:]))
+    x, _ = data.sem(key_sem, graph, args.n, (0.5, 2.0), 1.0, args.sem == "ev")
+    x = data.standardize(x) if args.scale == "std" else x
+    m = manifold.doubly_stochastic(SINKHORN_ITER)
+    mp = m if args.arm in INTERIOR else manifold.euclidean()
+    p0 = m.random(key_start, args.d)
+    params = (jnp.log(p0) if args.arm == "a0" else p0, jnp.zeros((args.d, args.d)))
+    f = partial(loss, args.arm, x)
+    if args.arm == "rtr":
+        pm = manifold.product(m, manifold.euclidean())
+        carry = (params, jnp.asarray(args.delta0))
+        step = jax.jit(partial(rtr_step, args.arm, args.d, pm, f))
+    else:
+        adam = optax.adam(args.lr)
+        on_p = {"rsgd": optim.rsgd(m, args.lr), "radam": optim.radam(m, args.lr)}
+        b = optax.stateless(partial(jax.tree.map, partial(birkhoff, args.eta)))
+        on_p |= {"a0": adam, "b": b}
+        opt = optax.multi_transform({"p": on_p[args.arm], "l": adam}, ("p", "l"))
+        carry = (params, opt.init(params))
+        step = jax.jit(partial(first_order_step, args.arm, mp, f, opt))
+    start = time.perf_counter()
+    taken, unchanged, previous = 0, 0, jnp.zeros((args.d, args.d))
+    while True:
+        new_carry, (p, l), scalars, ok = step(carry)
+        jax.block_until_ready(new_carry)
+        elapsed = time.perf_counter() - start
+        scalars = {k: float(v) for k, v in scalars.items()}
+        if args.stop == "round":
+            rounded = dag.round_permutation(p)
+            unchanged = unchanged + 1 if jnp.array_equal(rounded, previous) else 0
+            previous = rounded
+        run.log({**scalars, "time": elapsed, "step": taken}, step=taken)
+        taken += 1
+        stop = args.stop == "entry" and scalars["min_entry"] < MIN_ENTRY
+        stop |= args.stop == "round" and unchanged >= PATIENCE
+        if stop or not ok or taken >= args.steps:
+            break
+        carry = new_carry
+    if ok and not stop:
+        _, (p, l), scalars, _ = step(new_carry)
+        scalars = {k: float(v) for k, v in scalars.items()}
+    a_pred = dag.adjacency(dag.round_permutation(p), l, THRESHOLD)
+    precision, recall, f1 = metrics.precision_recall_f1(graph, a_pred)
+    row = {
+        "seed": args.seed,
+        "shd": int(metrics.shd(graph, a_pred)),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1": float(f1),
+        "edges": int(a_pred.sum()),
+        "time": elapsed,
+        "steps": taken,
+        "loss": scalars["loss"],
+        "grad_norm": scalars["grad_norm"],
+    }
+    run.log({"results": wandb.Table(columns=list(row), data=[list(row.values())])})
+    run.summary.update(row)
+    print(row)
+
+
+if __name__ == "__main__":
+    main()
