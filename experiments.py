@@ -1,3 +1,5 @@
+"""Run an experiment."""
+
 import argparse
 import atexit
 import time
@@ -40,6 +42,7 @@ def parse_args():
 
 
 def init(config):
+    """Start a W&B run for config."""
     run = wandb.init(
         project="riemdag",
         entity="king-ai-labs",
@@ -54,12 +57,14 @@ def init(config):
 
 
 def loss(arm, x, params):
+    """Evaluate the loss at params on data x."""
     if arm == "a0":
         return dag.sinkhorn_params_loss(params, x, 0.0, 1.0, SINKHORN_ITER)
     return dag.loss(params, x, 0.0)
 
 
 def report(arm, params, new_params, value, grad_norm):
+    """Return the P and L leaves, the scalars, and a finiteness flag."""
     theta, l = params
     p = manifold.sinkhorn(theta, SINKHORN_ITER) if arm == "a0" else theta
     leaf = new_params[0]
@@ -68,10 +73,12 @@ def report(arm, params, new_params, value, grad_norm):
 
 
 def birkhoff(eta, g, p):
+    """Return the projected-gradient displacement of p."""
     return dag.projected_gradient_step(p, g, eta, ALPHA, BIRKHOFF_ITER) - p
 
 
 def rtr_step(arm, d, pm, f, carry):
+    """Take one trust-region step and report its scalars."""
     tcg_iter = 2 * d**2
     new, s = optim.rtr(pm, f, carry[0], 1, carry[1], 10.0, 0.1, tcg_iter, 0.1, 1.0)
     pl, scalars, ok = report(arm, carry[0], new[0], s["loss"][0], s["grad_norm"][0])
@@ -79,6 +86,7 @@ def rtr_step(arm, d, pm, f, carry):
 
 
 def first_order_step(arm, mp, f, opt, carry):
+    """Take one optax step and report its scalars."""
     params, state = carry
     value, grads = jax.value_and_grad(f)(params)
     updates, state = opt.update(grads, state, params)
@@ -88,14 +96,19 @@ def first_order_step(arm, mp, f, opt, carry):
     return (new_params, state), *report(arm, params, new_params, value, norm)
 
 
+def standardize(x):
+    """Center each column and scale it to unit variance."""
+    return (x - x.mean(0)) / x.std(0)
+
 def main():
+    """Build the problem and the arm, run to the stop, score, and log."""
     args = parse_args()
     jax.config.update("jax_enable_x64", True)
     run = init({**vars(args), "job_type": "experiment", "tags": [args.tag]})
     key_graph, key_sem, key_start = jax.random.split(jax.random.key(args.seed), 3)
     graph = data.random_dag(key_graph, args.d, args.graph[:2], int(args.graph[2:]))
     x, _ = data.sem(key_sem, graph, args.n, (0.5, 2.0), 1.0, args.sem == "ev")
-    x = data.standardize(x) if args.scale == "std" else x
+    x = standardize(x) if args.scale == "std" else x
     m = manifold.doubly_stochastic(SINKHORN_ITER)
     mp = m if args.arm in INTERIOR else manifold.euclidean()
     p0 = m.random(key_start, args.d)
