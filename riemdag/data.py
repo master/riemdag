@@ -1,4 +1,5 @@
 """Random DAGs and linear Gaussian SEM samples."""
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -41,3 +42,8 @@ def sem(key, adjacency, n, weight_range, noise_scale, equal_variance):
         sigma = jax.random.uniform(key_sigma, (d,), minval=0.5, maxval=2.0)
     noise = noise_scale * sigma * jax.random.normal(key_noise, (n, d))
     return jnp.linalg.solve(jnp.eye(d) - w.T, noise.T).T, w
+
+
+def standardize(x):
+    """Center each column and scale it to unit variance."""
+    return (x - x.mean(0)) / x.std(0)

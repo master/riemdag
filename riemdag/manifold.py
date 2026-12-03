@@ -1,4 +1,5 @@
 """Doubly stochastic, Euclidean, and product manifolds."""
+
 from collections.abc import Callable
 from typing import NamedTuple
 

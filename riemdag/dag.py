@@ -1,4 +1,5 @@
 """Permutation-parameterized linear SEM loss and graph recovery."""
+
 import jax
 import jax.numpy as jnp
 from jax import lax

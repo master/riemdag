@@ -18,7 +18,17 @@ ALPHA = 0.5
 THRESHOLD = 0.3
 MIN_ENTRY = 1e-3
 PATIENCE = 50
+WARMUP = 200
 INTERIOR = ("rsgd", "radam", "rtr")
+CONSTANTS = {
+    "sinkhorn_iter": SINKHORN_ITER,
+    "birkhoff_iter": BIRKHOFF_ITER,
+    "alpha": ALPHA,
+    "threshold": THRESHOLD,
+    "min_entry": MIN_ENTRY,
+    "patience": PATIENCE,
+    "warmup": WARMUP,
+}
 
 
 def parse_args():
@@ -96,19 +106,17 @@ def first_order_step(arm, mp, f, opt, carry):
     return (new_params, state), *report(arm, params, new_params, value, norm)
 
 
-def standardize(x):
-    """Center each column and scale it to unit variance."""
-    return (x - x.mean(0)) / x.std(0)
-
 def main():
     """Build the problem and the arm, run to the stop, score, and log."""
     args = parse_args()
     jax.config.update("jax_enable_x64", True)
-    run = init({**vars(args), "job_type": "experiment", "tags": [args.tag]})
+    run = init(
+        {**vars(args), **CONSTANTS, "job_type": "experiment", "tags": [args.tag]}
+    )
     key_graph, key_sem, key_start = jax.random.split(jax.random.key(args.seed), 3)
     graph = data.random_dag(key_graph, args.d, args.graph[:2], int(args.graph[2:]))
     x, _ = data.sem(key_sem, graph, args.n, (0.5, 2.0), 1.0, args.sem == "ev")
-    x = standardize(x) if args.scale == "std" else x
+    x = data.standardize(x) if args.scale == "std" else x
     m = manifold.doubly_stochastic(SINKHORN_ITER)
     mp = m if args.arm in INTERIOR else manifold.euclidean()
     p0 = m.random(key_start, args.d)
@@ -135,7 +143,8 @@ def main():
         scalars = {k: float(v) for k, v in scalars.items()}
         if args.stop == "round":
             rounded = dag.round_permutation(p)
-            unchanged = unchanged + 1 if jnp.array_equal(rounded, previous) else 0
+            settled = taken >= WARMUP and jnp.array_equal(rounded, previous)
+            unchanged = unchanged + 1 if settled else 0
             previous = rounded
         run.log({**scalars, "time": elapsed, "step": taken}, step=taken)
         taken += 1
