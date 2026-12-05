@@ -5,14 +5,17 @@ import pytest
 
 from riemdag.dag import (
     adjacency,
+    golem_loss,
+    golem_nv_loss,
     loss,
     project_birkhoff,
     projected_gradient_step,
     round_permutation,
     sinkhorn_params_loss,
+    weights,
 )
 from riemdag.data import random_dag, sem, standardize
-from riemdag.metrics import precision_recall_f1, shd
+from riemdag.metrics import order_accuracy, precision_recall_f1, shd
 from riemdag.optim import radam
 
 
@@ -40,9 +43,39 @@ def test_loss_terms(problem, u):
     assert jnp.allclose(penalty, 0.3 * jnp.abs(jnp.tril(l, -1)).sum())
 
 
+def test_golem_loss_terms(problem, u, d, keys):
+    _, data, p, _ = problem
+    without_edges = golem_loss((p, jnp.triu(u)), data, 0.0)
+    assert jnp.allclose(without_edges, 0.5 * d * jnp.log(jnp.sum(data**2)))
+    q = jnp.eye(d)[jax.random.permutation(keys[3], d)]
+    w = weights(q, u)
+    assert abs(jnp.linalg.slogdet(jnp.eye(d) - w)[1]) < 1e-10
+    fit = 0.5 * d * jnp.log(jnp.sum((data - data @ w) ** 2))
+    assert jnp.allclose(golem_loss((q, u), data, 0.0), fit)
+
+
+def test_golem_nv_loss_terms(problem, u, d, keys):
+    _, data, p, _ = problem
+    without_edges = golem_nv_loss((p, jnp.triu(u)), data, 0.0)
+    assert jnp.allclose(without_edges, 0.5 * jnp.sum(jnp.log(jnp.sum(data**2, 0))))
+    q = jnp.eye(d)[jax.random.permutation(keys[3], d)]
+    residual = data - data @ weights(q, u)
+    fit = 0.5 * jnp.sum(jnp.log(jnp.sum(residual**2, 0)))
+    assert jnp.allclose(golem_nv_loss((q, u), data, 0.0), fit)
+
+
+def test_loss_smoothing(problem, u, d):
+    _, data, p, _ = problem
+    exact = loss((p, u), data, 0.3)
+    assert loss((p, u), data, 0.3, eps=0.0) == exact
+    smooth = loss((p, u), data, 0.3, 0.1)
+    assert 0 < exact - smooth < 0.3 * 0.1 * d**2
+
+
 def test_adjacency_recovers_graph(problem):
     graph, _, p, l = problem
     assert jnp.array_equal(adjacency(p, l, 0.3), graph)
+    assert order_accuracy(graph, p) == 1
 
 
 def test_round_permutation(x, d, keys):
@@ -105,3 +138,6 @@ def test_metrics_on_chain():
     assert jnp.allclose(scores, jnp.array([2 / 3, 1.0, 0.8]))
     scores = jnp.array(precision_recall_f1(chain, jnp.zeros_like(chain)))
     assert jnp.array_equal(scores, jnp.zeros(3))
+    assert order_accuracy(chain, jnp.eye(3)[jnp.array([2, 1, 0])]) == 1
+    assert order_accuracy(chain, jnp.eye(3)) == 0
+    assert order_accuracy(chain, jnp.eye(3)[jnp.array([1, 2, 0])]) == 0.5

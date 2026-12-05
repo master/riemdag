@@ -7,6 +7,7 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 import wandb
 
@@ -20,6 +21,9 @@ MIN_ENTRY = 1e-3
 PATIENCE = 50
 WARMUP = 200
 INTERIOR = ("rsgd", "radam", "rtr")
+FIXED = ("oracle", "random")
+OBJECTIVES = {"ls": dag.loss, "golem": dag.golem_loss, "notears": dag.notears_loss}
+OBJECTIVES["golem_nv"] = dag.golem_nv_loss
 CONSTANTS = {
     "sinkhorn_iter": SINKHORN_ITER,
     "birkhoff_iter": BIRKHOFF_ITER,
@@ -35,7 +39,7 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tag", required=True)
     parser.add_argument(
-        "--arm", required=True, choices=["rsgd", "radam", "rtr", "a0", "b"]
+        "--arm", required=True, choices=["rsgd", "radam", "rtr", "a0", "b", *FIXED]
     )
     parser.add_argument("--d", type=int)
     parser.add_argument("--graph")
@@ -47,7 +51,11 @@ def parse_args():
     parser.add_argument("--lr", type=float)
     parser.add_argument("--eta", type=float)
     parser.add_argument("--delta0", type=float)
+    parser.add_argument("--lam", type=float, default=0.0)
+    parser.add_argument("--eps", type=float, default=0.0)
     parser.add_argument("--stop", choices=["budget", "entry", "round"])
+    parser.add_argument("--objective", choices=list(OBJECTIVES), default="ls")
+    parser.add_argument("--data")
     return parser.parse_args()
 
 
@@ -66,11 +74,13 @@ def init(config):
     return run
 
 
-def loss(arm, x, params):
-    """Evaluate the loss at params on data x."""
+def loss(arm, objective, x, lam, eps, params):
+    """Evaluate the objective with penalty weight lam and smoothing eps at params on x."""
     if arm == "a0":
-        return dag.sinkhorn_params_loss(params, x, 0.0, 1.0, SINKHORN_ITER)
-    return dag.loss(params, x, 0.0)
+        return dag.sinkhorn_params_loss(
+            params, x, lam, 1.0, SINKHORN_ITER, eps=eps, objective=OBJECTIVES[objective]
+        )
+    return OBJECTIVES[objective](params, x, lam, eps)
 
 
 def report(arm, params, new_params, value, grad_norm):
@@ -80,6 +90,17 @@ def report(arm, params, new_params, value, grad_norm):
     leaf = new_params[0]
     ok = jnp.all(jnp.isfinite(leaf)) & (leaf.min() > 0 if arm in INTERIOR else True)
     return (p, l), {"loss": value, "grad_norm": grad_norm, "min_entry": p.min()}, ok
+
+
+def permutation(arm, key, graph):
+    """Return a topological order of graph as a permutation matrix, or a seeded one."""
+    d = graph.shape[0]
+    if arm == "random":
+        return jnp.eye(d)[jax.random.permutation(key, d)]
+    reach = jnp.linalg.inv(jnp.eye(d) - graph) > 0.5
+    p = jnp.eye(d)[:, jnp.argsort(reach.sum(1))]
+    assert jnp.all(jnp.triu(p.T @ graph @ p) == 0)
+    return p
 
 
 def birkhoff(eta, g, p):
@@ -102,7 +123,8 @@ def first_order_step(arm, mp, f, opt, carry):
     updates, state = opt.update(grads, state, params)
     new_params = optax.apply_updates(params, updates)
     rg = mp.rgrad(params[0], grads[0])
-    norm = jnp.sqrt(mp.inner(params[0], rg, rg) + jnp.sum(grads[1] ** 2))
+    on_p = 0.0 if arm in FIXED else mp.inner(params[0], rg, rg)
+    norm = jnp.sqrt(on_p + jnp.sum(grads[1] ** 2))
     return (new_params, state), *report(arm, params, new_params, value, norm)
 
 
@@ -114,14 +136,21 @@ def main():
         {**vars(args), **CONSTANTS, "job_type": "experiment", "tags": [args.tag]}
     )
     key_graph, key_sem, key_start = jax.random.split(jax.random.key(args.seed), 3)
-    graph = data.random_dag(key_graph, args.d, args.graph[:2], int(args.graph[2:]))
-    x, _ = data.sem(key_sem, graph, args.n, (0.5, 2.0), 1.0, args.sem == "ev")
-    x = data.standardize(x) if args.scale == "std" else x
+    if args.data:
+        file = np.load(args.data)
+        graph, x = jnp.asarray(file["B"]), jnp.asarray(file["X"])
+    else:
+        graph = data.random_dag(key_graph, args.d, args.graph[:2], int(args.graph[2:]))
+        x, _ = data.sem(key_sem, graph, args.n, (0.5, 2.0), 1.0, args.sem == "ev")
+        x = data.standardize(x) if args.scale == "std" else x
     m = manifold.doubly_stochastic(SINKHORN_ITER)
     mp = m if args.arm in INTERIOR else manifold.euclidean()
-    p0 = m.random(key_start, args.d)
+    if args.arm in FIXED:
+        p0 = permutation(args.arm, key_start, graph)
+    else:
+        p0 = m.random(key_start, args.d)
     params = (jnp.log(p0) if args.arm == "a0" else p0, jnp.zeros((args.d, args.d)))
-    f = partial(loss, args.arm, x)
+    f = partial(loss, args.arm, args.objective, x, args.lam, args.eps)
     if args.arm == "rtr":
         pm = manifold.product(m, manifold.euclidean())
         carry = (params, jnp.asarray(args.delta0))
@@ -130,7 +159,7 @@ def main():
         adam = optax.adam(args.lr)
         on_p = {"rsgd": optim.rsgd(m, args.lr), "radam": optim.radam(m, args.lr)}
         b = optax.stateless(partial(jax.tree.map, partial(birkhoff, args.eta)))
-        on_p |= {"a0": adam, "b": b}
+        on_p |= {"a0": adam, "b": b} | dict.fromkeys(FIXED, optax.set_to_zero())
         opt = optax.multi_transform({"p": on_p[args.arm], "l": adam}, ("p", "l"))
         carry = (params, opt.init(params))
         step = jax.jit(partial(first_order_step, args.arm, mp, f, opt))
@@ -156,7 +185,8 @@ def main():
     if ok and not stop:
         _, (p, l), scalars, _ = step(new_carry)
         scalars = {k: float(v) for k, v in scalars.items()}
-    a_pred = dag.adjacency(dag.round_permutation(p), l, THRESHOLD)
+    rounded = dag.round_permutation(p)
+    a_pred = dag.adjacency(rounded, l, THRESHOLD)
     precision, recall, f1 = metrics.precision_recall_f1(graph, a_pred)
     row = {
         "seed": args.seed,
@@ -165,6 +195,7 @@ def main():
         "recall": float(recall),
         "f1": float(f1),
         "edges": int(a_pred.sum()),
+        "order_accuracy": float(metrics.order_accuracy(graph, rounded)),
         "time": elapsed,
         "steps": taken,
         "loss": scalars["loss"],
